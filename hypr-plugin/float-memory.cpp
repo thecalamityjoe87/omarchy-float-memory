@@ -517,7 +517,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     s_cmd = HyprlandAPI::registerHyprCtlCommand(handle, IPC::Socket1::SCommand{.name = "floatmemory", .handler = floatmemoryCmd});
 
-    return {"float-memory", "Remember floating window size and position per app", "thecalamityjoe87", "1.0.0+" FLOAT_MEMORY_BUILD};
+    return {"float-memory", "Remember floating window size and position per app", "thecalamityjoe87", "1.1.0+" FLOAT_MEMORY_BUILD};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
