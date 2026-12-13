@@ -11,7 +11,8 @@
 //  - For each app (window class) only its first floating window is remembered,
 //    so dialogs it opens later do not overwrite the main window's spot.
 //  - A window is restored when it opens (or is made floating) and no other
-//    floating window of that app is open.
+//    floating window of that app is open. One closed maximized opens
+//    maximized, and un-maximizing puts it back on its remembered spot.
 //  - It stays on the monitor it opened on; a spot saved on another monitor is
 //    scaled across, and everything is clamped to the area clear of bars.
 //  - Skipped: windows without a class, Quickshell surfaces, portal and other
@@ -55,10 +56,16 @@
 namespace {
 
     constexpr auto SAMPLE_EVERY = std::chrono::seconds(2);
+    // Some apps move their window just after it opens (Chromium with
+    // --force-device-scale-factor does), after the restore already ran. For a
+    // short while after a restore, put such a window back.
+    constexpr auto SETTLE_CHECK = std::chrono::milliseconds(50);
+    constexpr auto SETTLE_FOR   = std::chrono::milliseconds(1500);
 
     struct SEntry {
         std::string monitor;
         int         mw = 0, mh = 0, x = 0, y = 0, w = 0, h = 0;
+        bool        max = false; // closed maximized; x/y/w/h stay the spot from before
         bool        operator==(const SEntry&) const = default;
     };
 
@@ -66,8 +73,15 @@ namespace {
     std::map<std::string, PHLWINDOWREF> s_owner; // class -> window whose spot is kept
     bool                                s_dirty = false;
 
-    SP<CEventLoopTimer>                 s_timer;
-    CHyprSignalListener                 s_open, s_floating, s_close, s_exit;
+    struct SSettle {
+        PHLWINDOWREF                          window;
+        CBox                                  box;
+        std::chrono::steady_clock::time_point until;
+    };
+    std::vector<SSettle>                s_settling;
+
+    SP<CEventLoopTimer>                 s_timer, s_settleTimer;
+    CHyprSignalListener                 s_open, s_floating, s_fullscreen, s_close, s_exit;
     SP<IPC::Socket1::SCommand>          s_cmd;
 
     std::string                         stateDir() {
@@ -196,6 +210,8 @@ namespace {
                             e.w = n;
                         else if (*key == "h")
                             e.h = n;
+                        else if (*key == "max")
+                            e.max = n != 0;
                     }
                 } while (r.eat(','));
                 if (!r.eat('}'))
@@ -210,8 +226,8 @@ namespace {
         std::string out = "{";
         bool        first = true;
         for (const auto& [cls, e] : s_saved) {
-            out += std::format("{}\n {}: {{\n  \"h\": {},\n  \"mh\": {},\n  \"monitor\": {},\n  \"mw\": {},\n  \"w\": {},\n  \"x\": {},\n  \"y\": {}\n }}", first ? "" : ",",
-                               quote(cls), e.h, e.mh, quote(e.monitor), e.mw, e.w, e.x, e.y);
+            out += std::format("{}\n {}: {{\n  \"h\": {},\n  \"max\": {},\n  \"mh\": {},\n  \"monitor\": {},\n  \"mw\": {},\n  \"w\": {},\n  \"x\": {},\n  \"y\": {}\n }}",
+                               first ? "" : ",", quote(cls), e.h, e.max ? 1 : 0, e.mh, quote(e.monitor), e.mw, e.w, e.x, e.y);
             first = false;
         }
         return out + "\n}\n";
@@ -249,18 +265,26 @@ namespace {
         return w->metadata().appID();
     }
 
-    // A floating, normal top-level app window on a regular workspace.
-    bool eligible(const PHLWINDOW& w) {
+    // A floating, normal top-level app window on a regular workspace, which
+    // may be maximized or fullscreen.
+    bool eligibleAnyMode(const PHLWINDOW& w) {
         if (!w || !w->mapped() || !w->isFloating() || !w->layoutTarget())
             return false;
         if (!w->m_workspace || w->m_workspace->type() != Workspace::eWorkspaceType::NORMAL || !w->m_workspace->m_monitor)
-            return false;
-        if (Fullscreen::controller()->isFullscreen(w))
             return false;
         const auto TRAITS = w->backend().traits();
         if (TRAITS.overrideRedirect || TRAITS.modal || w->backend().parent())
             return false;
         return !skippedClass(classOf(w));
+    }
+
+    // The same, and neither maximized nor fullscreen.
+    bool eligible(const PHLWINDOW& w) {
+        return eligibleAnyMode(w) && !Fullscreen::controller()->isFullscreen(w);
+    }
+
+    bool maximized(const PHLWINDOW& w) {
+        return Fullscreen::controller()->getFullscreenModes(w).internal == Fullscreen::FSMODE_MAXIMIZED;
     }
 
     bool otherFloatingOfClass(const PHLWINDOW& w, const std::string& cls) {
@@ -281,8 +305,13 @@ namespace {
 
     // ---- remembering ----
 
+    bool settling(const PHLWINDOW& w) {
+        return std::ranges::any_of(s_settling, [&](const SSettle& s) { return s.window.lock() == w; });
+    }
+
     void record(const PHLWINDOW& w) {
-        if (!eligible(w))
+        // Not while it may still be pushed off its restored spot.
+        if (!eligibleAnyMode(w) || settling(w))
             return;
         const auto CLS   = classOf(w);
         auto&      owner = s_owner[CLS];
@@ -290,6 +319,17 @@ namespace {
             owner = w;
         if (owner.lock() != w)
             return;
+
+        // Maximized: note it, and keep the spot it had before. Real fullscreen
+        // is left out: it is not a state to reopen in.
+        if (Fullscreen::controller()->isFullscreen(w)) {
+            auto it = s_saved.find(CLS);
+            if (maximized(w) && it != s_saved.end() && !it->second.max) {
+                it->second.max = true;
+                s_dirty        = true;
+            }
+            return;
+        }
 
         const auto MON = w->m_workspace->m_monitor.lock();
         const auto BOX = w->layoutTarget()->position();
@@ -305,6 +345,7 @@ namespace {
             .y       = (int)std::lround(BOX.y - MB.y),
             .w       = (int)std::lround(BOX.w),
             .h       = (int)std::lround(BOX.h),
+            .max     = false,
         };
         auto it = s_saved.find(CLS);
         if (it == s_saved.end() || it->second != e) {
@@ -323,12 +364,15 @@ namespace {
 
     // ---- restoring ----
 
-    void restore(const PHLWINDOW& w) {
+    // Puts w on its app's saved spot. On open (reopen = true) it is skipped
+    // when another window of the app is already floating, and a window closed
+    // maximized is maximized again.
+    void restore(const PHLWINDOW& w, bool reopen = true) {
         if (!eligible(w))
             return;
         const auto CLS = classOf(w);
         const auto IT  = s_saved.find(CLS);
-        if (IT == s_saved.end() || otherFloatingOfClass(w, CLS))
+        if (IT == s_saved.end() || (reopen && otherFloatingOfClass(w, CLS)))
             return;
         const auto& e = IT->second;
 
@@ -360,8 +404,40 @@ namespace {
         x = std::clamp(x, UX, std::max(UX, UX + UW - W));
         y = std::clamp(y, UY, std::max(UY, UY + UH - H));
 
-        w->layoutTarget()->setPositionGlobal(CBox{MB.x + x, MB.y + y, W, H});
+        const CBox BOX{MB.x + x, MB.y + y, W, H};
+        w->layoutTarget()->setPositionGlobal(BOX);
         s_owner[CLS] = w;
+
+        std::erase_if(s_settling, [&](const SSettle& s) { return !s.window || s.window.lock() == w; });
+
+        // Its spot underneath is set first, so un-maximizing goes back to it.
+        if (reopen && e.max) {
+            Fullscreen::controller()->setFullscreenMode(w, Fullscreen::FSMODE_MAXIMIZED);
+            return;
+        }
+
+        s_settling.push_back({.window = w, .box = BOX, .until = std::chrono::steady_clock::now() + SETTLE_FOR});
+        s_settleTimer->updateTimeout(SETTLE_CHECK);
+    }
+
+    // Put windows that moved off their restored spot back, unless the user is
+    // dragging them or they stopped being a plain floating window.
+    void settle() {
+        const auto NOW = std::chrono::steady_clock::now();
+        std::erase_if(s_settling, [&](const SSettle& s) {
+            const auto W = s.window.lock();
+            if (!W || NOW >= s.until || !eligible(W))
+                return true;
+            const auto TARGET = W->layoutTarget();
+            if (g_layoutManager->dragController()->target() == TARGET)
+                return true;
+            const auto BOX = TARGET->position();
+            if (std::abs(BOX.x - s.box.x) > 1 || std::abs(BOX.y - s.box.y) > 1)
+                TARGET->setPositionGlobal(CBox{s.box.x, s.box.y, BOX.w, BOX.h});
+            return false;
+        });
+        if (!s_settling.empty())
+            s_settleTimer->updateTimeout(SETTLE_CHECK);
     }
 
     // ---- hyprctl floatmemory ----
@@ -411,6 +487,22 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             s_owner.erase(CLS);
         flush();
     });
+    // Un-maximized: Hyprland would center it; go back to the remembered spot,
+    // which is the one from before it was maximized.
+    s_fullscreen = ev.fullscreen.listen([](PHLWINDOW w) {
+        if (!w || !eligible(w))
+            return;
+        const auto CLS = classOf(w);
+        if (!s_owner.contains(CLS) || s_owner[CLS].lock() != w)
+            return;
+        if (auto it = s_saved.find(CLS); it != s_saved.end()) {
+            if (it->second.max) {
+                it->second.max = false;
+                s_dirty        = true;
+            }
+            restore(w, false);
+        }
+    });
     s_exit = Event::bus()->m_events.exit.listen([] { sampleAll(); });
 
     s_timer = makeShared<CEventLoopTimer>(SAMPLE_EVERY, [](SP<CEventLoopTimer> self, void*) {
@@ -418,6 +510,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         self->updateTimeout(SAMPLE_EVERY);
     }, nullptr);
     g_pEventLoopManager->addTimer(s_timer);
+
+    // Disarmed until a restore arms it.
+    s_settleTimer = makeShared<CEventLoopTimer>(std::nullopt, [](SP<CEventLoopTimer>, void*) { settle(); }, nullptr);
+    g_pEventLoopManager->addTimer(s_settleTimer);
 
     s_cmd = HyprlandAPI::registerHyprCtlCommand(handle, IPC::Socket1::SCommand{.name = "floatmemory", .handler = floatmemoryCmd});
 
@@ -430,8 +526,14 @@ APICALL EXPORT void PLUGIN_EXIT() {
         g_pEventLoopManager->removeTimer(s_timer);
         s_timer.reset();
     }
+    if (s_settleTimer) {
+        g_pEventLoopManager->removeTimer(s_settleTimer);
+        s_settleTimer.reset();
+    }
+    s_settling.clear();
     s_open.reset();
     s_floating.reset();
+    s_fullscreen.reset();
     s_close.reset();
     s_exit.reset();
 }

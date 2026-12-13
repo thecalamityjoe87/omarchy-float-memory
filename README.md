@@ -15,12 +15,16 @@ animation. The window simply appears in the right place, with no jump.
   floating window, so dialogs it opens later don't overwrite the main window's spot.
 - A window is restored when it opens, or is made floating (Super + T), and no
   other floating window of that app is already open.
+- A window closed maximized opens maximized again, and un-maximizing it puts it
+  back on its remembered spot instead of the center.
+- Apps that move their own window just after it opens (Chromium run with
+  `--force-device-scale-factor`, for one) are put back on their spot.
 - It stays on the monitor it opened on. A spot saved on another monitor is
   scaled across proportionally, and the window and its titlebar are kept clear
   of the bar.
 - Left alone: child dialogs and modals, file pickers and portal dialogs,
   Quickshell surfaces, windows on special workspaces (minimized, drop-down
-  console), and fullscreen windows.
+  console), and fullscreen windows (maximized ones are remembered).
 - Positions are saved when a window closes and checked every 2 seconds while it
   is open, so a crash or logout loses at most a couple of seconds.
 
