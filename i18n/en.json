@@ -1,0 +1,7 @@
+{
+  "title": "Float Memory",
+  "error.tools": "Can't build the window memory add-on: install base-devel (g++ and pkg-config).",
+  "error.restart": "Hyprland was updated. Log out and back in to turn window memory back on.",
+  "error.build": "The window memory add-on failed to build for this Hyprland version.",
+  "error.load": "Hyprland refused to load the window memory add-on."
+}
