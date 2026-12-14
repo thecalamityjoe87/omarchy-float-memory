@@ -70,10 +70,14 @@ namespace {
 
     constexpr auto SAMPLE_EVERY = std::chrono::seconds(2);
     // Some apps move their window just after it opens (Chromium with
-    // --force-device-scale-factor does), after the restore already ran. For a
-    // short while after a restore, put such a window back.
-    constexpr auto SETTLE_CHECK = std::chrono::milliseconds(50);
-    constexpr auto SETTLE_FOR   = std::chrono::milliseconds(1500);
+    // --force-device-scale-factor does), after the restore already ran, and
+    // Chrome shrinks itself back to its own remembered size a second or more
+    // after, once its session is restored. For a while after a restore, put
+    // such a window back, its size a few times at most so an app that insists
+    // on its own size is not fought forever.
+    constexpr auto SETTLE_CHECK    = std::chrono::milliseconds(50);
+    constexpr auto SETTLE_FOR      = std::chrono::milliseconds(4000);
+    constexpr int  SETTLE_RESIZES  = 3;
 
     struct SEntry {
         std::string monitor;
@@ -91,6 +95,7 @@ namespace {
         PHLWINDOWREF                          window;
         CBox                                  box;
         std::chrono::steady_clock::time_point until;
+        int                                   resizes = 0;
     };
     std::vector<SSettle>                s_settling;
 
@@ -516,10 +521,11 @@ namespace {
     // change size. Runs every sample, and every 50 ms while one settles.
     void holdZoomed() {
         pruneZoomed();
-        const auto DRAGGED = g_layoutManager->dragController()->target();
+        const auto DT      = g_layoutManager->dragController()->target();
+        const auto DRAGGED = DT ? DT->window() : nullptr;
         for (auto& z : s_zoomed) {
             const auto W = z.window.lock();
-            if (!W || Fullscreen::controller()->isFullscreen(W) || (DRAGGED && DRAGGED == W->layoutTarget()))
+            if (!W || Fullscreen::controller()->isFullscreen(W) || (DRAGGED && DRAGGED == W))
                 continue;
             const auto AREA = workArea(W);
             if (!sameBox(AREA, z.area)) {
@@ -537,12 +543,13 @@ namespace {
         const auto& DC = g_layoutManager->dragController();
         if (!DC->dragThresholdReached())
             return;
-        const auto TARGET = DC->target();
-        if (!TARGET)
+        const auto TARGET  = DC->target();
+        const auto DRAGGED = TARGET ? TARGET->window() : nullptr;
+        if (!DRAGGED)
             return;
         std::erase_if(s_zoomed, [&](const SZoom& z) {
             const auto W = z.window.lock();
-            if (!W || W->layoutTarget() != TARGET)
+            if (!W || W != DRAGGED)
                 return false;
             setSavedMax(W, false);
             return true;
@@ -571,9 +578,10 @@ namespace {
     }
 
     // The hook on CWindow::commitWindow. On a window's first commit Hyprland
-    // tells a floating window to pick its own size, so an app reopened
-    // maximized drew its first frame small and then grew. Ask for the
-    // maximized size right away instead.
+    // tells a floating window to pick its own size. An app then draws its
+    // own default size first, and some (Chrome) go back to it after being
+    // resized to their spot. Ask for the remembered size right away instead:
+    // the maximized size, or the spot's size.
     using FCommitWindow = void (*)(Desktop::View::CWindow*, bool);
     CFunctionHook* s_commitHook = nullptr;
 
@@ -596,7 +604,7 @@ namespace {
         if (skippedClass(CLS))
             return;
         const auto IT = s_saved.find(CLS);
-        if (IT == s_saved.end() || !IT->second.max || otherFloatingOfClass(W, CLS))
+        if (IT == s_saved.end() || otherFloatingOfClass(W, CLS))
             return;
         // No monitor is chosen yet either: it opens on the focused one.
         auto MON = self->m_monitor.lock();
@@ -604,9 +612,15 @@ namespace {
             MON = Desktop::focusState()->monitor();
         if (!MON || !MON->m_activeWorkspace)
             return;
-        Vector2D size{(double)IT->second.zw, (double)IT->second.zh};
-        if (size.x < 1 || size.y < 1)
-            size = MON->m_activeWorkspace->space()->workArea(true).size();
+        const auto& e  = IT->second;
+        const auto  WA = MON->m_activeWorkspace->space()->workArea(true);
+        Vector2D    size;
+        if (e.max) {
+            size = {(double)e.zw, (double)e.zh};
+            if (size.x < 1 || size.y < 1)
+                size = WA.size();
+        } else
+            size = {std::min<double>(e.w, WA.w), std::min<double>(e.h, WA.h)};
         self->backend().configure(CBox{{}, size}, MON);
     }
 
@@ -694,17 +708,23 @@ namespace {
     void settle() {
         const auto NOW = std::chrono::steady_clock::now();
         holdZoomed();
-        std::erase_if(s_settling, [&](const SSettle& s) {
+        std::erase_if(s_settling, [&](SSettle& s) {
             const auto W = s.window.lock();
             if (!W || NOW >= s.until || !eligible(W))
                 return true;
             if (zoomOf(W))
                 return false; // held by holdZoomed above
             const auto TARGET = W->layoutTarget();
-            if (g_layoutManager->dragController()->target() == TARGET)
-                return true;
-            const auto BOX = TARGET->position();
-            if (std::abs(BOX.x - s.box.x) > 1 || std::abs(BOX.y - s.box.y) > 1)
+            const auto DT     = g_layoutManager->dragController()->target();
+            if (DT && DT->window() == W)
+                return true; // the user took it
+            const auto BOX     = TARGET->position();
+            const bool MOVED   = std::abs(BOX.x - s.box.x) > 1 || std::abs(BOX.y - s.box.y) > 1;
+            const bool RESIZED = std::abs(BOX.w - s.box.w) > 1 || std::abs(BOX.h - s.box.h) > 1;
+            if (RESIZED && s.resizes < SETTLE_RESIZES) {
+                s.resizes++;
+                TARGET->setPositionGlobal(s.box);
+            } else if (MOVED)
                 TARGET->setPositionGlobal(CBox{s.box.x, s.box.y, BOX.w, BOX.h});
             return false;
         });
@@ -841,7 +861,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     s_cmd = HyprlandAPI::registerHyprCtlCommand(handle, IPC::Socket1::SCommand{.name = "floatmemory", .handler = floatmemoryCmd});
 
-    return {"float-memory", "Remember floating window size and position per app", "thecalamityjoe87", "1.2.0+" FLOAT_MEMORY_BUILD};
+    return {"float-memory", "Remember floating window size and position per app", "thecalamityjoe87", "1.2.1+" FLOAT_MEMORY_BUILD};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "thecalamityjoe87.float-memory",
   "name": "Float Memory",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "thecalamityjoe87",
   "license": "MIT",
   "description": "Floating windows reopen at the size and position you last left them, per app. Applied inside Hyprland as the window opens, so it appears in place instead of opening and then jumping.",

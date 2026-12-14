@@ -25,8 +25,12 @@ animation. The window simply appears in the right place, with no jump.
   windows, which is why Omarchy un-maximizes it whenever a window opens.
 - A window closed maximized opens maximized again, and un-maximizing it puts it
   back on its remembered spot instead of the center.
-- Apps that move their own window just after it opens (Chromium run with
-  `--force-device-scale-factor`, for one) are put back on their spot.
+- A window is asked for its remembered size before it first draws, so it does
+  not open at its own default size and then jump.
+- Apps that move or resize their own window just after it opens (Chromium run
+  with `--force-device-scale-factor` moves it; Chrome shrinks back to its own
+  remembered size once its session is restored) are put back on their spot
+  for a few seconds, unless you drag the window yourself.
 - It stays on the monitor it opened on. A spot saved on another monitor is
   scaled across proportionally, and the window and its titlebar are kept clear
   of the bar.
@@ -77,8 +81,8 @@ Be aware of this before installing:
   nothing is downloaded. Like any Hyprland plugin, it runs inside the compositor.
 - It hooks two Hyprland functions: `CFullscreenController::setFullscreenMode`,
   to turn maximize requests for floating windows into the fill-the-screen
-  maximize above, and `CWindow::commitWindow`, to send an app that reopens
-  maximized its size before its first frame. Everything else is passed through unchanged. If the hook
+  maximize above, and `CWindow::commitWindow`, to send a reopening window its
+  remembered size before its first frame. Everything else is passed through unchanged. If the hook
   cannot be installed you get a notification and maximize works as usual.
 - No `sudo`, no systemd units, and no changes to your Hyprland or Omarchy config.
 - It writes only `~/.local/state/float-memory/positions.json` (remembered spots),
