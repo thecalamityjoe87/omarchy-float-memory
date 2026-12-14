@@ -18,16 +18,29 @@
 //  - Skipped: windows without a class, Quickshell surfaces, portal and other
 //    dialogs, child (transient) windows, special workspaces, fullscreen.
 //
+// Maximize: a floating window asked to maximize (title bar button, double
+// click, Super+Alt+F) is not put in Hyprland's maximized mode, which is a
+// fullscreen mode: it covers floating windows, so Omarchy unmaximizes it as
+// soon as another window opens on the workspace. Instead it stays a plain
+// floating window and is sized to the work area (the same box Hyprland's
+// maximize uses), so a new window simply opens on top of it. Asking again
+// puts it back where it was. Dragging or resizing it with the mouse ends the
+// maximized state; an app moving its own window is put back.
+// This hooks CFullscreenController::setFullscreenMode; everything else
+// (tiled windows, real fullscreen) goes through unchanged.
+//
 // State: ~/.local/state/float-memory/positions.json. On first run, positions
 // saved by the older hypr-float-memory script (~/.local/state/omarchy/
 // float-positions.json, same format) are read in.
 // `hyprctl floatmemory` prints what is remembered.
 #include <hyprland/src/plugins/PluginAPI.hpp>
+#include <hyprland/src/plugins/HookSystem.hpp>
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowBackend.hpp>
 #include <hyprland/src/desktop/view/window/WindowMetadata.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/target/Target.hpp>
@@ -66,6 +79,7 @@ namespace {
         std::string monitor;
         int         mw = 0, mh = 0, x = 0, y = 0, w = 0, h = 0;
         bool        max = false; // closed maximized; x/y/w/h stay the spot from before
+        int         zw = 0, zh = 0; // its maximized size, sent before its first frame
         bool        operator==(const SEntry&) const = default;
     };
 
@@ -80,8 +94,20 @@ namespace {
     };
     std::vector<SSettle>                s_settling;
 
+    // Floating windows maximized by filling the work area. `before` is the
+    // spot to go back to, `area` the box it was given. Only a mouse drag or
+    // resize ends it (or maximizing again); an app nudging its own window is
+    // put back, as Hyprland's maximize would.
+    struct SZoom {
+        PHLWINDOWREF window;
+        CBox         before, area;
+    };
+    std::vector<SZoom>                  s_zoomed;
+
+    CFunctionHook*                      s_fsHook = nullptr;
+
     SP<CEventLoopTimer>                 s_timer, s_settleTimer;
-    CHyprSignalListener                 s_open, s_floating, s_fullscreen, s_close, s_exit;
+    CHyprSignalListener                 s_open, s_openLate, s_floating, s_fullscreen, s_close, s_exit, s_drag;
     SP<IPC::Socket1::SCommand>          s_cmd;
 
     std::string                         stateDir() {
@@ -212,6 +238,10 @@ namespace {
                             e.h = n;
                         else if (*key == "max")
                             e.max = n != 0;
+                        else if (*key == "zw")
+                            e.zw = n;
+                        else if (*key == "zh")
+                            e.zh = n;
                     }
                 } while (r.eat(','));
                 if (!r.eat('}'))
@@ -226,8 +256,8 @@ namespace {
         std::string out = "{";
         bool        first = true;
         for (const auto& [cls, e] : s_saved) {
-            out += std::format("{}\n {}: {{\n  \"h\": {},\n  \"max\": {},\n  \"mh\": {},\n  \"monitor\": {},\n  \"mw\": {},\n  \"w\": {},\n  \"x\": {},\n  \"y\": {}\n }}",
-                               first ? "" : ",", quote(cls), e.h, e.max ? 1 : 0, e.mh, quote(e.monitor), e.mw, e.w, e.x, e.y);
+            out += std::format("{}\n {}: {{\n  \"h\": {},\n  \"max\": {},\n  \"mh\": {},\n  \"monitor\": {},\n  \"mw\": {},\n  \"w\": {},\n  \"x\": {},\n  \"y\": {},\n  \"zh\": {},\n  \"zw\": {}\n }}",
+                               first ? "" : ",", quote(cls), e.h, e.max ? 1 : 0, e.mh, quote(e.monitor), e.mw, e.w, e.x, e.y, e.zh, e.zw);
             first = false;
         }
         return out + "\n}\n";
@@ -287,6 +317,42 @@ namespace {
         return Fullscreen::controller()->getFullscreenModes(w).internal == Fullscreen::FSMODE_MAXIMIZED;
     }
 
+    // ---- maximizing by filling the work area ----
+
+    bool sameBox(const CBox& a, const CBox& b) {
+        return std::abs(a.x - b.x) <= 2 && std::abs(a.y - b.y) <= 2 && std::abs(a.w - b.w) <= 2 && std::abs(a.h - b.h) <= 2;
+    }
+
+    // Forget windows that are gone or no longer plain floating windows. A
+    // window in real fullscreen keeps its entry: it comes back to the filled
+    // box after.
+    void pruneZoomed() {
+        std::erase_if(s_zoomed, [](const SZoom& z) {
+            const auto W = z.window.lock();
+            return !W || !eligibleAnyMode(W);
+        });
+    }
+
+    SZoom* zoomOf(const PHLWINDOW& w) {
+        pruneZoomed();
+        for (auto& z : s_zoomed) {
+            if (z.window.lock() == w)
+                return &z;
+        }
+        return nullptr;
+    }
+
+    // The work area, less what the window's decorations (the titlebar) take
+    // outside its box, so the titlebar stays clear of the bar too.
+    CBox workArea(const PHLWINDOW& w) {
+        const CBox  AREA = w->m_workspace->space()->workArea(true);
+        const auto  D    = g_pDecorationPositioner->getWindowDecorationReserved(w);
+        return CBox{AREA.x + D.topLeft.x, AREA.y + D.topLeft.y, std::max(100.0, AREA.w - D.topLeft.x - D.bottomRight.x),
+                    std::max(80.0, AREA.h - D.topLeft.y - D.bottomRight.y)};
+    }
+
+    void setSavedMax(const PHLWINDOW& w, bool max);
+
     bool otherFloatingOfClass(const PHLWINDOW& w, const std::string& cls) {
         for (const auto& o : Desktop::windowState()->windows()) {
             if (o && o != w && o->mapped() && o->isFloating() && classOf(o) == cls)
@@ -320,6 +386,17 @@ namespace {
         if (owner.lock() != w)
             return;
 
+        // Maximized by filling the work area: the same, and its spot is the
+        // one it had before.
+        if (zoomOf(w)) {
+            auto it = s_saved.find(CLS);
+            if (it != s_saved.end() && !it->second.max) {
+                it->second.max = true;
+                s_dirty        = true;
+            }
+            return;
+        }
+
         // Maximized: note it, and keep the spot it had before. Real fullscreen
         // is left out: it is not a state to reopen in.
         if (Fullscreen::controller()->isFullscreen(w)) {
@@ -348,13 +425,193 @@ namespace {
             .max     = false,
         };
         auto it = s_saved.find(CLS);
+        if (it != s_saved.end())
+            e.zw = it->second.zw, e.zh = it->second.zh;
         if (it == s_saved.end() || it->second != e) {
             s_saved[CLS] = e;
             s_dirty      = true;
         }
     }
 
+    void setSavedMax(const PHLWINDOW& w, bool max) {
+        const auto CLS = classOf(w);
+        if (!s_owner.contains(CLS) || s_owner[CLS].lock() != w)
+            return;
+        if (auto it = s_saved.find(CLS); it != s_saved.end() && it->second.max != max) {
+            it->second.max = max;
+            s_dirty        = true;
+        }
+    }
+
+    void setSavedZoomSize(const PHLWINDOW& w, const CBox& area) {
+        const auto CLS = classOf(w);
+        if (auto it = s_saved.find(CLS); it != s_saved.end() && s_owner[CLS].lock() == w) {
+            const int ZW = (int)std::lround(area.w), ZH = (int)std::lround(area.h);
+            if (it->second.zw != ZW || it->second.zh != ZH) {
+                it->second.zw = ZW, it->second.zh = ZH;
+                s_dirty = true;
+            }
+        }
+    }
+
+    // Maximizes w. `before` is where it goes back to: given on reopen (the
+    // saved spot), else where it is now, which is then remembered. `area`
+    // overrides the filled box (on reopen, built from the saved size).
+    void zoom(const PHLWINDOW& w, std::optional<CBox> before = std::nullopt, std::optional<CBox> area = std::nullopt) {
+        if (!before)
+            record(w); // its spot, before it is covered by the maximized box
+        std::erase_if(s_settling, [&](const SSettle& s) { return !s.window || s.window.lock() == w; });
+        std::erase_if(s_zoomed, [&](const SZoom& z) { return !z.window || z.window.lock() == w; });
+        const auto AREA = area.value_or(workArea(w));
+        s_zoomed.push_back({.window = w, .before = before.value_or(w->layoutTarget()->position()), .area = AREA});
+        w->layoutTarget()->setPositionGlobal(AREA);
+        setSavedMax(w, true);
+        setSavedZoomSize(w, AREA);
+        // Some apps move their window just after (see SETTLE_FOR).
+        s_settling.push_back({.window = w, .box = AREA, .until = std::chrono::steady_clock::now() + SETTLE_FOR});
+        s_settleTimer->updateTimeout(SETTLE_CHECK);
+    }
+
+    void unzoom(const PHLWINDOW& w) {
+        const auto Z = zoomOf(w);
+        if (!Z)
+            return;
+        const CBox BEFORE = Z->before;
+        std::erase_if(s_zoomed, [&](const SZoom& z) { return z.window.lock() == w; });
+        w->layoutTarget()->setPositionGlobal(BEFORE);
+        setSavedMax(w, false);
+    }
+
+    // The hook on CFullscreenController::setFullscreenMode.
+    using FSetFullscreenMode = void (*)(Fullscreen::CFullscreenController*, PHLWINDOW, std::optional<Fullscreen::eFullscreenMode>,
+                                        std::optional<Fullscreen::eFullscreenMode>, std::optional<bool>, Fullscreen::eFullscreenMutationContext);
+
+    void hkSetFullscreenMode(Fullscreen::CFullscreenController* self, PHLWINDOW w, std::optional<Fullscreen::eFullscreenMode> internal,
+                             std::optional<Fullscreen::eFullscreenMode> client, std::optional<bool> layoutAware, Fullscreen::eFullscreenMutationContext context) {
+        // Only plain compositor requests for a window's own mode: client
+        // requests and group transfers keep Hyprland's handling.
+        if (w && internal && !client && context == Fullscreen::FULLSCREEN_MUTATION_NORMAL && eligible(w)) {
+            // Maximize asked of a window that is not in a fullscreen mode:
+            // fill the work area, or, already filled, go back (a toggle, as
+            // Omarchy's button and double click and Super+Alt+F are).
+            if (*internal == Fullscreen::FSMODE_MAXIMIZED) {
+                if (zoomOf(w))
+                    unzoom(w);
+                else
+                    zoom(w);
+                return;
+            }
+            if (*internal == Fullscreen::FSMODE_NONE && zoomOf(w)) {
+                unzoom(w);
+                return;
+            }
+        }
+        ((FSetFullscreenMode)s_fsHook->m_original)(self, w, internal, client, layoutAware, context);
+    }
+
+    // A maximized window an app moved or resized on its own goes back to the
+    // filled box, unless the user is dragging it or it is in real fullscreen.
+    // The filled box is measured again each time: decorations can come or go
+    // after the window opened (a titlebar attached late), and the bar can
+    // change size. Runs every sample, and every 50 ms while one settles.
+    void holdZoomed() {
+        pruneZoomed();
+        const auto DRAGGED = g_layoutManager->dragController()->target();
+        for (auto& z : s_zoomed) {
+            const auto W = z.window.lock();
+            if (!W || Fullscreen::controller()->isFullscreen(W) || (DRAGGED && DRAGGED == W->layoutTarget()))
+                continue;
+            const auto AREA = workArea(W);
+            if (!sameBox(AREA, z.area)) {
+                z.area = AREA;
+                setSavedZoomSize(W, AREA);
+            }
+            if (!sameBox(W->layoutTarget()->position(), z.area))
+                W->layoutTarget()->setPositionGlobal(z.area);
+        }
+    }
+
+    // A mouse drag or resize of a maximized window ends its maximized state;
+    // it keeps the size it has.
+    void onDragMotion() {
+        const auto& DC = g_layoutManager->dragController();
+        if (!DC->dragThresholdReached())
+            return;
+        const auto TARGET = DC->target();
+        if (!TARGET)
+            return;
+        std::erase_if(s_zoomed, [&](const SZoom& z) {
+            const auto W = z.window.lock();
+            if (!W || W->layoutTarget() != TARGET)
+                return false;
+            setSavedMax(W, false);
+            return true;
+        });
+    }
+
+    // After a reload nothing is known to be maximized: windows saved as
+    // maximized that still fill the work area are taken up again, going back
+    // to their saved spot when un-maximized.
+    void adoptZoomed() {
+        for (const auto& w : Desktop::windowState()->windows()) {
+            if (!eligible(w))
+                continue;
+            const auto IT = s_saved.find(classOf(w));
+            if (IT == s_saved.end() || !IT->second.max)
+                continue;
+            const auto& e    = IT->second;
+            const auto  AREA = workArea(w);
+            const auto  POS  = w->layoutTarget()->position();
+            if (!sameBox(POS, AREA) && !(std::abs(POS.w - e.zw) <= 2 && std::abs(POS.h - e.zh) <= 2))
+                continue;
+            const auto  MB = w->m_workspace->m_monitor->logicalBox();
+            s_zoomed.push_back({.window = w, .before = CBox{MB.x + e.x, MB.y + e.y, (double)e.w, (double)e.h}, .area = AREA});
+            s_owner[classOf(w)] = w;
+        }
+    }
+
+    // The hook on CWindow::commitWindow. On a window's first commit Hyprland
+    // tells a floating window to pick its own size, so an app reopened
+    // maximized drew its first frame small and then grew. Ask for the
+    // maximized size right away instead.
+    using FCommitWindow = void (*)(Desktop::View::CWindow*, bool);
+    CFunctionHook* s_commitHook = nullptr;
+
+    void hkCommitWindow(Desktop::View::CWindow* self, bool initialCommit) {
+        ((FCommitWindow)s_commitHook->m_original)(self, initialCommit);
+        if (!initialCommit || !self || !self->backend().valid() || self->backend().parent())
+            return;
+        const auto W = self->m_self.lock();
+        if (!W)
+            return;
+        // Its workspace and float rules are not settled yet. Hyprland itself
+        // sends a tiled size when its layout predicts one; then it will tile,
+        // and is left alone.
+        if (!self->m_ruleApplicator->static_.floating.value_or(false)) {
+            const auto PRED = g_layoutManager->predictSizeForNewTiledTarget();
+            if (PRED && PRED->x > 0 && PRED->y > 0)
+                return;
+        }
+        const auto CLS = classOf(W);
+        if (skippedClass(CLS))
+            return;
+        const auto IT = s_saved.find(CLS);
+        if (IT == s_saved.end() || !IT->second.max || otherFloatingOfClass(W, CLS))
+            return;
+        // No monitor is chosen yet either: it opens on the focused one.
+        auto MON = self->m_monitor.lock();
+        if (!MON)
+            MON = Desktop::focusState()->monitor();
+        if (!MON || !MON->m_activeWorkspace)
+            return;
+        Vector2D size{(double)IT->second.zw, (double)IT->second.zh};
+        if (size.x < 1 || size.y < 1)
+            size = MON->m_activeWorkspace->space()->workArea(true).size();
+        self->backend().configure(CBox{{}, size}, MON);
+    }
+
     void sampleAll() {
+        holdZoomed();
         // Forget owners whose window is gone, so another window of that app can own it.
         std::erase_if(s_owner, [](const auto& kv) { return !kv.second || !kv.second->mapped(); });
         for (const auto& w : Desktop::windowState()->windows())
@@ -405,16 +662,28 @@ namespace {
         y = std::clamp(y, UY, std::max(UY, UY + UH - H));
 
         const CBox BOX{MB.x + x, MB.y + y, W, H};
-        w->layoutTarget()->setPositionGlobal(BOX);
         s_owner[CLS] = w;
 
-        std::erase_if(s_settling, [&](const SSettle& s) { return !s.window || s.window.lock() == w; });
-
-        // Its spot underneath is set first, so un-maximizing goes back to it.
+        // Reopened maximized: straight to the maximized box, with the saved
+        // spot to go back to. Not via the spot: the app would draw that size
+        // first and then grow. The box comes from the saved maximized size:
+        // decorations are not final yet while the window opens (Omarchy's
+        // rules drop the titlebar of self-framed browsers only after), so
+        // they cannot be measured now. Borders are taken as even, and the
+        // titlebar as on top.
         if (reopen && e.max) {
-            Fullscreen::controller()->setFullscreenMode(w, Fullscreen::FSMODE_MAXIMIZED);
+            std::optional<CBox> area;
+            const auto          WA = w->m_workspace->space()->workArea(true);
+            if (e.zw > 0 && e.zh > 0 && e.zw <= WA.w && e.zh <= WA.h) {
+                const double SIDE = (WA.w - e.zw) / 2.0;
+                area              = CBox{WA.x + SIDE, WA.y + (WA.h - e.zh) - SIDE, (double)e.zw, (double)e.zh};
+            }
+            zoom(w, BOX, area);
             return;
         }
+
+        w->layoutTarget()->setPositionGlobal(BOX);
+        std::erase_if(s_settling, [&](const SSettle& s) { return !s.window || s.window.lock() == w; });
 
         s_settling.push_back({.window = w, .box = BOX, .until = std::chrono::steady_clock::now() + SETTLE_FOR});
         s_settleTimer->updateTimeout(SETTLE_CHECK);
@@ -424,10 +693,13 @@ namespace {
     // dragging them or they stopped being a plain floating window.
     void settle() {
         const auto NOW = std::chrono::steady_clock::now();
+        holdZoomed();
         std::erase_if(s_settling, [&](const SSettle& s) {
             const auto W = s.window.lock();
             if (!W || NOW >= s.until || !eligible(W))
                 return true;
+            if (zoomOf(W))
+                return false; // held by holdZoomed above
             const auto TARGET = W->layoutTarget();
             if (g_layoutManager->dragController()->target() == TARGET)
                 return true;
@@ -446,7 +718,7 @@ namespace {
         std::string out = std::format("state: {}\n", statePath());
         for (const auto& [cls, e] : s_saved) {
             const auto OWNER = s_owner.contains(cls) && s_owner[cls] ? std::format(" (tracking 0x{:x})", (uintptr_t)s_owner[cls].get()) : "";
-            out += std::format("{}: {}x{} at {},{} on {}{}\n", cls, e.w, e.h, e.x, e.y, e.monitor, OWNER);
+            out += std::format("{}: {}x{} at {},{} on {}{}{}\n", cls, e.w, e.h, e.x, e.y, e.monitor, e.max ? " maximized" : "", OWNER);
         }
         return IPC::Socket1::SResponse(out);
     }
@@ -474,6 +746,25 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     s_open = ev.open.listen([](PHLWINDOW w) {
         restore(w);
     });
+    // By now the window's rules and decorations are final: a window opened
+    // maximized gets the box they call for, if it differs.
+    s_openLate = ev.openLate.listen([](PHLWINDOW w) {
+        for (auto& z : s_zoomed) {
+            if (z.window.lock() != w)
+                continue;
+            const auto AREA = workArea(w);
+            if (!sameBox(AREA, z.area)) {
+                z.area = AREA;
+                w->layoutTarget()->setPositionGlobal(AREA);
+                setSavedZoomSize(w, AREA);
+                for (auto& st : s_settling) {
+                    if (st.window.lock() == w)
+                        st.box = AREA;
+                }
+            }
+            return;
+        }
+    });
     // A window made floating later (Super+T) goes back to its app's spot too.
     s_floating = ev.floating.listen([](PHLWINDOW w) {
         if (w && w->isFloating())
@@ -492,6 +783,18 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     s_fullscreen = ev.fullscreen.listen([](PHLWINDOW w) {
         if (!w || !eligible(w))
             return;
+        // Back from real fullscreen to a filled work area: keep it filled.
+        for (const auto& z : s_zoomed) {
+            if (z.window.lock() == w) {
+                const auto AREA = workArea(w);
+                for (auto& zz : s_zoomed) {
+                    if (zz.window.lock() == w)
+                        zz.area = AREA;
+                }
+                w->layoutTarget()->setPositionGlobal(AREA);
+                return;
+            }
+        }
         const auto CLS = classOf(w);
         if (!s_owner.contains(CLS) || s_owner[CLS].lock() != w)
             return;
@@ -504,6 +807,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         }
     });
     s_exit = Event::bus()->m_events.exit.listen([] { sampleAll(); });
+    s_drag = g_layoutManager->dragController()->m_events.motion.listen([] { onDragMotion(); });
+
+    adoptZoomed();
 
     s_timer = makeShared<CEventLoopTimer>(SAMPLE_EVERY, [](SP<CEventLoopTimer> self, void*) {
         sampleAll();
@@ -515,9 +821,27 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     s_settleTimer = makeShared<CEventLoopTimer>(std::nullopt, [](SP<CEventLoopTimer>, void*) { settle(); }, nullptr);
     g_pEventLoopManager->addTimer(s_settleTimer);
 
+    for (const auto& fn : HyprlandAPI::findFunctionsByName(handle, "setFullscreenMode")) {
+        if (!fn.demangled.contains("CFullscreenController::setFullscreenMode"))
+            continue;
+        s_fsHook = HyprlandAPI::createFunctionHook(handle, fn.address, (void*)&hkSetFullscreenMode);
+        break;
+    }
+    for (const auto& fn : HyprlandAPI::findFunctionsByName(handle, "commitWindow")) {
+        if (!fn.demangled.contains("CWindow::commitWindow"))
+            continue;
+        s_commitHook = HyprlandAPI::createFunctionHook(handle, fn.address, (void*)&hkCommitWindow);
+        break;
+    }
+    if (s_commitHook && !s_commitHook->hook())
+        s_commitHook = nullptr;
+
+    if (!s_fsHook || !s_fsHook->hook())
+        HyprlandAPI::addNotification(handle, "[float-memory] could not hook maximize; floating windows maximize the usual way", CHyprColor{1.0, 0.6, 0.2, 1.0}, 6000);
+
     s_cmd = HyprlandAPI::registerHyprCtlCommand(handle, IPC::Socket1::SCommand{.name = "floatmemory", .handler = floatmemoryCmd});
 
-    return {"float-memory", "Remember floating window size and position per app", "thecalamityjoe87", "1.1.0+" FLOAT_MEMORY_BUILD};
+    return {"float-memory", "Remember floating window size and position per app", "thecalamityjoe87", "1.2.0+" FLOAT_MEMORY_BUILD};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
@@ -531,9 +855,14 @@ APICALL EXPORT void PLUGIN_EXIT() {
         s_settleTimer.reset();
     }
     s_settling.clear();
+    s_zoomed.clear();
+    s_fsHook     = nullptr; // Hyprland removes a plugin's hooks when it unloads
+    s_commitHook = nullptr;
     s_open.reset();
+    s_openLate.reset();
     s_floating.reset();
     s_fullscreen.reset();
     s_close.reset();
     s_exit.reset();
+    s_drag.reset();
 }

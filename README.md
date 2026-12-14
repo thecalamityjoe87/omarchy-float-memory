@@ -15,6 +15,14 @@ animation. The window simply appears in the right place, with no jump.
   floating window, so dialogs it opens later don't overwrite the main window's spot.
 - A window is restored when it opens, or is made floating (Super + T), and no
   other floating window of that app is already open.
+- Maximizing a floating window (titlebar button, double click, Super + Alt + F)
+  fills the screen but keeps it an ordinary floating window, so opening another
+  window no longer un-maximizes it: the new one simply opens on top. Maximizing
+  again puts it back where it was. It sits below the bar with its titlebar
+  showing. Dragging or resizing it with the mouse ends the maximized state; an
+  app moving its own window is put back. An app reopened maximized is asked for
+  its maximized size before it draws, so it opens full size instead of growing. Hyprland's own maximize is a fullscreen mode that covers floating
+  windows, which is why Omarchy un-maximizes it whenever a window opens.
 - A window closed maximized opens maximized again, and un-maximizing it puts it
   back on its remembered spot instead of the center.
 - Apps that move their own window just after it opens (Chromium run with
@@ -67,6 +75,11 @@ Be aware of this before installing:
   `~/.local/share/float-memory/float-memory-<hyprland-commit>-<source-hash>.so`
   and loads it with `hyprctl plugin load`. No prebuilt binaries are shipped, and
   nothing is downloaded. Like any Hyprland plugin, it runs inside the compositor.
+- It hooks two Hyprland functions: `CFullscreenController::setFullscreenMode`,
+  to turn maximize requests for floating windows into the fill-the-screen
+  maximize above, and `CWindow::commitWindow`, to send an app that reopens
+  maximized its size before its first frame. Everything else is passed through unchanged. If the hook
+  cannot be installed you get a notification and maximize works as usual.
 - No `sudo`, no systemd units, and no changes to your Hyprland or Omarchy config.
 - It writes only `~/.local/state/float-memory/positions.json` (remembered spots),
   the build cache above, and a lock file in `$XDG_RUNTIME_DIR/float-memory/`.
