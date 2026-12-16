@@ -29,6 +29,11 @@
 // This hooks CFullscreenController::setFullscreenMode; everything else
 // (tiled windows, real fullscreen) goes through unchanged.
 //
+// Title bar clicks: when a panel or the desktop has the keyboard, Hyprland goes
+// on treating the last window as the focused one, and the title bar add-on
+// takes the click on its bar without focusing it again. So a click on that
+// window's title bar hands the keyboard back to it.
+//
 // State: ~/.local/state/float-memory/positions.json. On first run, positions
 // saved by the older hypr-float-memory script (~/.local/state/omarchy/
 // float-positions.json, same format) are read in.
@@ -41,6 +46,8 @@
 #include <hyprland/src/desktop/view/window/WindowMetadata.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/desktop/state/ViewState.hpp>
+#include <hyprland/src/desktop/view/View.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/target/Target.hpp>
@@ -49,6 +56,7 @@
 #include <hyprland/src/managers/eventLoop/EventLoopTimer.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/output/Monitor.hpp>
+#include <hyprland/src/pointer/PointerManager.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 #include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <hyprland/src/render/decorations/DecorationPositioner.hpp>
@@ -112,7 +120,8 @@ namespace {
     CFunctionHook*                      s_fsHook = nullptr;
 
     SP<CEventLoopTimer>                 s_timer, s_settleTimer;
-    CHyprSignalListener                 s_open, s_openLate, s_floating, s_fullscreen, s_close, s_exit, s_drag;
+    CHyprSignalListener                 s_open, s_openLate, s_floating, s_fullscreen, s_close, s_exit, s_drag, s_button;
+    UP<SEventLoopDoLaterLock>           s_refocus;
     SP<IPC::Socket1::SCommand>          s_cmd;
 
     std::string                         stateDir() {
@@ -537,6 +546,53 @@ namespace {
         }
     }
 
+    // Whether the keyboard is with a layer (a panel, the desktop) or nobody,
+    // rather than with a window or one of its popups.
+    bool keyboardOffWindows() {
+        const auto SURF = Desktop::focusState()->surface();
+        if (!SURF)
+            return true;
+        const auto WL   = Desktop::View::CWLSurface::fromResource(SURF);
+        const auto VIEW = WL ? WL->view() : nullptr;
+        return VIEW && VIEW->type() == Desktop::View::VIEW_TYPE_LAYER_SURFACE;
+    }
+
+    // See "Title bar clicks" at the top. Only the strip above the window that
+    // its decorations reserve counts, and only where nothing lies over it.
+    void onButton(const IPointer::SButtonEvent& e) {
+        constexpr uint32_t LEFT_BUTTON = 0x110; // BTN_LEFT
+        if (e.button != LEFT_BUTTON || e.state != WL_POINTER_BUTTON_STATE_PRESSED)
+            return;
+        const auto W = Desktop::focusState()->window();
+        if (!W || !W->mapped() || !keyboardOffWindows())
+            return;
+
+        const auto POS = Pointer::mgr()->position();
+        const auto BOX = W->getWindowMainSurfaceBox();
+        const auto TOP = g_pDecorationPositioner->getWindowDecorationReserved(W).topLeft.y;
+        if (POS.y >= BOX.y || POS.y < BOX.y - TOP || POS.x < BOX.x || POS.x >= BOX.x + BOX.w)
+            return;
+
+        const auto HIT = Desktop::viewState()->hitTest();
+        if (HIT.windowAt(POS, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING) != W)
+            return;
+        if (const auto MON = Desktop::focusState()->monitor()) {
+            for (const int LAYER : {2, 3}) { // top, overlay
+                Vector2D local;
+                PHLLS    found;
+                if (HIT.layerSurfaceAt(POS, &MON->m_layerSurfaceLayers[LAYER], &local, &found))
+                    return;
+            }
+        }
+
+        // After the click itself is dealt with: it may close the window.
+        s_refocus = g_pEventLoopManager->doLaterLock([ref = PHLWINDOWREF{W}] {
+            const auto W = ref.lock();
+            if (W && W->mapped() && Desktop::focusState()->window() == W && keyboardOffWindows())
+                Desktop::focusState()->fullWindowFocus(W, Desktop::FOCUS_REASON_CLICK_DOWN);
+        });
+    }
+
     // A mouse drag or resize of a maximized window ends its maximized state;
     // it keeps the size it has.
     void onDragMotion() {
@@ -828,6 +884,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     });
     s_exit = Event::bus()->m_events.exit.listen([] { sampleAll(); });
     s_drag = g_layoutManager->dragController()->m_events.motion.listen([] { onDragMotion(); });
+    s_button = Event::bus()->m_events.input.mouse.button.listen([](const IPointer::SButtonEvent& e, Event::SCallbackInfo&) { onButton(e); });
 
     adoptZoomed();
 
@@ -861,7 +918,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     s_cmd = HyprlandAPI::registerHyprCtlCommand(handle, IPC::Socket1::SCommand{.name = "floatmemory", .handler = floatmemoryCmd});
 
-    return {"float-memory", "Remember floating window size and position per app", "thecalamityjoe87", "1.2.1+" FLOAT_MEMORY_BUILD};
+    return {"float-memory", "Remember floating window size and position per app", "thecalamityjoe87", "1.2.2+" FLOAT_MEMORY_BUILD};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
@@ -885,4 +942,6 @@ APICALL EXPORT void PLUGIN_EXIT() {
     s_close.reset();
     s_exit.reset();
     s_drag.reset();
+    s_button.reset();
+    s_refocus.reset();
 }

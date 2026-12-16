@@ -37,6 +37,9 @@ animation. The window simply appears in the right place, with no jump.
 - Left alone: child dialogs and modals, file pickers and portal dialogs,
   Quickshell surfaces, windows on special workspaces (minimized, drop-down
   console), and fullscreen windows (maximized ones are remembered).
+- Clicking the title bar of the last window you used gives it the keyboard back
+  when a panel or the desktop has it. Hyprland alone only does that for a click
+  inside the window.
 - Positions are saved when a window closes and checked every 2 seconds while it
   is open, so a crash or logout loses at most a couple of seconds.
 
